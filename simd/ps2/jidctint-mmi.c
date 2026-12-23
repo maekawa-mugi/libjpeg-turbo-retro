@@ -9,13 +9,14 @@
  * Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
  * See README.ijg and the original jidctint.c for terms and attribution.
  *
- * MMI handles the zero-AC test, eight 16-bit coefficient products, and
- * four parallel 32-bit butterfly pairs in both transform passes.
- * The middle fixed-point stages match the IJG integer reference.
+ * The default is the all-MMI kernel in kernels-mmi.S.  It has the exact
+ * rounding and post-IDCT wrapping of the IJG integer reference, but keeps
+ * the values between the two passes in 16 bits.  Blocks with coefficients
+ * too large for that use the partial-MMI C version in this file, in which
+ * MMI handles the coefficient products and the butterflies.
  *
- * This implementation is intentionally conservative: the complete IDCT
- * retains the reference integer operations and exact post-IDCT wrapping,
- * rather than using inaccurate floating point approximations.
+ * Defining PS2_EXPERIMENTAL_IDCT_EVEN selects a variant of the C version
+ * for all blocks.
  *
  * SPDX-License-Identifier: IJG
  */
@@ -322,8 +323,14 @@ ps2_dequant_block(const JCOEF *coef, const ISLOW_MULT_TYPE *quant,
  * IJG reference LL&M transform (unaltered fixed-point constants, shifts,
  * and 8-bit limiting, except for the MMI DC-only early exit).
  */
+#if defined(PS2_EXPERIMENTAL_IDCT_EVEN)
+#define idct_islow_c  jsimd_idct_islow_ps2mmi
 HIDDEN void
-jsimd_idct_islow_ps2mmi(void *dct_table,
+#else
+#define PS2_IDCT_KERNEL
+static __attribute__((noinline)) void
+#endif
+idct_islow_c(void *dct_table,
                  JCOEFPTR coef_block, JSAMPARRAY output_buf,
                  JDIMENSION output_col)
 {
@@ -598,3 +605,23 @@ jsimd_idct_islow_ps2mmi(void *dct_table,
     wsptr += DCTSIZE;           /* advance pointer to next row */
   }
 }
+
+#if defined(PS2_IDCT_KERNEL)
+
+/* Both pointers must be 16-byte aligned.  Returns nonzero if a coefficient
+ * column was too large; the 8x8 output block is then invalid. */
+EXTERN(int) jsimd_idct_islow_core_ps2mmi(void *dct_table, JCOEFPTR coef_block,
+                                         JSAMPARRAY output_buf,
+                                         JDIMENSION output_col);
+
+HIDDEN void
+jsimd_idct_islow_ps2mmi(void *dct_table, JCOEFPTR coef_block,
+                        JSAMPARRAY output_buf, JDIMENSION output_col)
+{
+  if ((((uintptr_t)dct_table | (uintptr_t)coef_block) & 15) != 0 ||
+      jsimd_idct_islow_core_ps2mmi(dct_table, coef_block, output_buf,
+                                   output_col) != 0)
+    idct_islow_c(dct_table, coef_block, output_buf, output_col);
+}
+
+#endif

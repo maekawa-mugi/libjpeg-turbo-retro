@@ -540,25 +540,27 @@ if(NOT HAVE_PS2_MMI)
 endif()
 
 option(WITH_PS2_EXPERIMENTAL_MERGED
-  "Enable experimental PS2 MMI 4-byte merged upsampling/color conversion" OFF)
+  "Enable PS2 MMI 4-byte merged upsampling/color conversion" ON)
 
 option(WITH_PS2_EXPERIMENTAL_MERGED_PMULTH
   "Use experimental 8-lane PMULTH for the PS2 merged YCbCr color matrix" OFF)
 
 option(WITH_PS2_EXPERIMENTAL_COLOR
-  "Enable experimental PS2 MMI 4-byte YCbCr to RGB conversion" OFF)
+  "Enable PS2 MMI 4-byte YCbCr to RGB conversion" ON)
 
 option(WITH_PS2_EXPERIMENTAL_IDCT
-  "Enable experimental PS2 MMI dequantization, odd multiplications, and IDCT butterflies"
-  OFF)
+  "Enable PS2 MMI dequantization and accurate integer IDCT"
+  ON)
 
 option(WITH_PS2_EXPERIMENTAL_IDCT_EVEN
   "Enable experimental 3-of-8-lane PS2 MMI IDCT even-part rotator (benchmark separately)"
   OFF)
 
-add_library(simd OBJECT ps2/jsimdcpu.c ps2/jdsample-mmi.c
+enable_language(ASM)
+add_library(simd OBJECT ps2/jsimdcpu.c ps2/kernels-mmi.S ps2/jdsample-mmi.c
   ps2/jdsample-fancy-mmi.c ps2/jcsample-mmi.c
-  ps2/jidctint-mmi.c ps2/jdcolor-mmi.c ps2/jdmerge-mmi.c jsimd.c)
+  ps2/jidctint-mmi.c ps2/jdcolor-mmi.c ps2/jdmerge-mmi.c
+  ps2/jquanti-mmi.c jsimd.c)
 
 if(WITH_PS2_EXPERIMENTAL_IDCT)
   target_compile_definitions(simd PRIVATE PS2_EXPERIMENTAL_IDCT=1)

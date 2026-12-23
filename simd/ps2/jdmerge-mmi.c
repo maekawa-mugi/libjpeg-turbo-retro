@@ -2,17 +2,103 @@
  * PS2 Emotion Engine (R5900) merged 2:1 upsampling and YCbCr to RGBX.
  *
  * The original merged converter generates chroma offsets once per pair of
- * luma pixels.  Preserve its exact 16.16 fixed-point rounding while packing
- * four pixels into a 128-bit MMI store without creating expanded Cb/Cr rows.
+ * luma pixels.  Preserve its exact 16.16 fixed-point rounding without
+ * creating expanded Cb/Cr rows.  The 16-pixel kernels are in kernels-mmi.S.
  *
- * The color matrix is currently scalar; the saturating 16-bit clamp and
- * pack are MMI.  Benchmark against jdmerge.c before enabling by default.
+ * Defining PS2_EXPERIMENTAL_MERGED_PMULTH selects the earlier four-pixel
+ * version instead.
  *
  * SPDX-License-Identifier: Zlib
  */
 #include "../jsimdint.h"
 #include <stdint.h>
 #include <string.h>
+
+#if !defined(PS2_EXPERIMENTAL_MERGED_PMULTH)
+
+/* Convert blocks * 16 pixels per row; h2v1 ignores y1 and dst1.  The aligned
+ * kernels need 16-byte aligned luma and output and 8-byte aligned chroma.
+ * rgbx writes 0xFF last, xrgb writes it first. */
+typedef void (*merged_kernel) (const JSAMPLE *y0, const JSAMPLE *y1,
+                               const JSAMPLE *cb, const JSAMPLE *cr,
+                               JSAMPLE *dst0, JSAMPLE *dst1,
+                               unsigned int blocks, const void *constants);
+#define PS2_MERGED_KERNEL(name) \
+EXTERN(void) name(const JSAMPLE *y0, const JSAMPLE *y1, const JSAMPLE *cb, \
+                  const JSAMPLE *cr, JSAMPLE *dst0, JSAMPLE *dst1, \
+                  unsigned int blocks, const void *constants);
+PS2_MERGED_KERNEL(jsimd_merged_h2v1_rgbx_aligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v1_rgbx_unaligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v1_xrgb_aligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v1_xrgb_unaligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v2_rgbx_aligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v2_rgbx_unaligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v2_xrgb_aligned_ps2mmi)
+PS2_MERGED_KERNEL(jsimd_merged_h2v2_xrgb_unaligned_ps2mmi)
+extern const int jconst_ycc_rgb_ps2mmi[], jconst_ycc_bgr_ps2mmi[];
+
+static void
+merged_rows16(JDIMENSION width, JSAMPIMAGE input_buf,
+              JDIMENSION in_row_group_ctr, JSAMPARRAY output_buf,
+              int vertical, merged_kernel aligned, merged_kernel unaligned,
+              const void *constants)
+{
+  unsigned int blocks = width / 16, tail = width % 16;
+  JDIMENSION done = width - tail;
+  JSAMPARRAY luma = input_buf[0] + vertical * in_row_group_ctr;
+  const JSAMPLE *y0 = luma[0], *y1 = luma[vertical - 1];
+  const JSAMPLE *cb = input_buf[1][in_row_group_ctr];
+  const JSAMPLE *cr = input_buf[2][in_row_group_ctr];
+  JSAMPLE *dst0 = output_buf[0], *dst1 = output_buf[vertical - 1];
+
+  if (blocks) {
+    if ((((uintptr_t)y0 | (uintptr_t)y1 | (uintptr_t)dst0 |
+          (uintptr_t)dst1) & 15) == 0 &&
+        (((uintptr_t)cb | (uintptr_t)cr) & 7) == 0)
+      aligned(y0, y1, cb, cr, dst0, dst1, blocks, constants);
+    else
+      unaligned(y0, y1, cb, cr, dst0, dst1, blocks, constants);
+  }
+  if (tail) {
+    /* Never read past ceil(width / 2) Cb/Cr bytes or write past a row. */
+    JSAMPLE in[4][16] __attribute__((aligned(16)));
+    JSAMPLE out[2][64] __attribute__((aligned(16)));
+
+    memcpy(in[0], y0 + done, tail);
+    memcpy(in[1], y1 + done, tail);
+    memcpy(in[2], cb + done / 2, (tail + 1) / 2);
+    memcpy(in[3], cr + done / 2, (tail + 1) / 2);
+    aligned(in[0], in[1], in[2], in[3], out[0], out[1], 1, constants);
+    memcpy(dst0 + 4 * done, out[0], 4 * tail);
+    if (vertical == 2)
+      memcpy(dst1 + 4 * done, out[1], 4 * tail);
+  }
+}
+
+#define PS2_MERGED(layout, v, order, constants) \
+HIDDEN void \
+jsimd_h2v##v##_##layout##_merged_upsample_ps2mmi \
+  (JDIMENSION width, JSAMPIMAGE input_buf, JDIMENSION in_row_group_ctr, \
+   JSAMPARRAY output_buf) \
+{ \
+  merged_rows16(width, input_buf, in_row_group_ctr, output_buf, v, \
+                jsimd_merged_h2v##v##_##order##_aligned_ps2mmi, \
+                jsimd_merged_h2v##v##_##order##_unaligned_ps2mmi, \
+                constants); \
+}
+
+#define PS2_MERGED_LAYOUT(layout, order, constants) \
+PS2_MERGED(layout, 1, order, constants) \
+PS2_MERGED(layout, 2, order, constants)
+
+/* The constants name the order of the color bytes from the high address
+ * down for xrgb, hence the exchange there. */
+PS2_MERGED_LAYOUT(extrgbx, rgbx, jconst_ycc_rgb_ps2mmi)
+PS2_MERGED_LAYOUT(extbgrx, rgbx, jconst_ycc_bgr_ps2mmi)
+PS2_MERGED_LAYOUT(extxbgr, xrgb, jconst_ycc_rgb_ps2mmi)
+PS2_MERGED_LAYOUT(extxrgb, xrgb, jconst_ycc_bgr_ps2mmi)
+
+#else
 
 static const short clamp255[8] __attribute__((aligned(16))) =
   { 255, 255, 255, 255, 255, 255, 255, 255 };
@@ -40,7 +126,6 @@ chroma_offsets(int cb, int cr, int *r, int *g, int *b)
  * experimental because shuffling the products via HI/LO may cost more than
  * scalar multiplication on the Emotion Engine.
  */
-#if defined(PS2_EXPERIMENTAL_MERGED_PMULTH)
 static const short merge_coeff[8] __attribute__((aligned(16))) = {
   26345, -14942, -22554, 18734,
   26345, -14942, -22554, 18734
@@ -66,13 +151,11 @@ merge_mul8_mmi(const short lanes[8], JLONG products[8])
     : "r" (lanes), "r" (merge_coeff), "r" (products)
     : "$8", "$9", "$10", "$11", "$12", "$13", "$14", "memory");
 }
-#endif
 
 static INLINE void
 chroma_offsets2(int cb0, int cr0, int cb1, int cr1,
                 int r[2], int g[2], int b[2])
 {
-#if defined(PS2_EXPERIMENTAL_MERGED_PMULTH)
   short lanes[8] __attribute__((aligned(16)));
   JLONG products[8] __attribute__((aligned(16)));
   int cb[2] = { cb0 - 128, cb1 - 128 };
@@ -92,10 +175,6 @@ chroma_offsets2(int cb0, int cr0, int cb1, int cr1,
            ((products[4 * i + 2] + products[4 * i + 3] + 32768) >> 16);
     b[i] = 2 * cb[i] + ((products[4 * i + 1] + 32768) >> 16);
   }
-#else
-  chroma_offsets(cb0, cr0, &r[0], &g[0], &b[0]);
-  chroma_offsets(cb1, cr1, &r[1], &g[1], &b[1]);
-#endif
 }
 
 static INLINE JSAMPLE
@@ -228,3 +307,5 @@ PS2_MERGED_LAYOUT(extrgbx, EXT_RGBX_RED, EXT_RGBX_GREEN, EXT_RGBX_BLUE, 3)
 PS2_MERGED_LAYOUT(extbgrx, EXT_BGRX_RED, EXT_BGRX_GREEN, EXT_BGRX_BLUE, 3)
 PS2_MERGED_LAYOUT(extxbgr, EXT_XBGR_RED, EXT_XBGR_GREEN, EXT_XBGR_BLUE, 0)
 PS2_MERGED_LAYOUT(extxrgb, EXT_XRGB_RED, EXT_XRGB_GREEN, EXT_XRGB_BLUE, 0)
+
+#endif

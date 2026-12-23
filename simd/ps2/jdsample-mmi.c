@@ -10,32 +10,13 @@
 #include "../jsimdint.h"
 #include <stdint.h>
 
-/*
- * Expand 16 source bytes to 32 bytes by duplicating each source sample.
- *
- * PEXTLB/PEXTUB operate on all 128 bits of the EE general-purpose registers.
- * Passing the same source in both operands interleaves each byte with itself.
- * LQ and SQ require 16-byte alignment.  The caller checks BOTH pointers
- * before entering this fast path, and uses a bounded scalar tail otherwise.
- *
- * This is specifically PS2 R5900 MMI, not Loongson MMI.
- */
-static void
-expand16_mmi(const JSAMPLE *src, JSAMPLE *dst)
-{
-  __asm__ volatile(
-    ".set push\n\t"
-    ".set noreorder\n\t"
-    "lq $8, 0(%0)\n\t"
-    "pextlb $9, $8, $8\n\t"
-    "pextub $10, $8, $8\n\t"
-    "sq $9, 0(%1)\n\t"
-    "sq $10, 16(%1)\n\t"
-    ".set pop\n\t"
-    :
-    : "r" (src), "r" (dst)
-    : "$8", "$9", "$10", "memory");
-}
+/* Expand blocks * 64 source samples.  All pointers 16-byte aligned. */
+EXTERN(void) jsimd_h2v1_upsample_core_ps2mmi(const JSAMPLE *src,
+                                             JSAMPLE *dst, JSAMPLE *unused,
+                                             unsigned int blocks);
+EXTERN(void) jsimd_h2v2_upsample_core_ps2mmi(const JSAMPLE *src,
+                                             JSAMPLE *dst0, JSAMPLE *dst1,
+                                             unsigned int blocks);
 
 /*
  * One horizontal expansion feeds two output rows for h2v2 sampling.
@@ -61,29 +42,20 @@ expand16_pair_mmi(const JSAMPLE *src, JSAMPLE *dst0, JSAMPLE *dst1)
     : "$8", "$9", "$10", "memory");
 }
 
-/* Write exactly width bytes, including odd-width images.  No reads beyond
+/* Finish a row pair from an even column on; dst0 may equal dst1.  Write
+ * exactly width bytes, including odd-width images.  No reads beyond
  * ceil(width / 2) input samples and no writes into JPEG's row padding. */
-static void
-expand_row(JDIMENSION width, const JSAMPLE *src, JSAMPLE *dst)
+static __attribute__((noinline)) void
+expand_tail(JDIMENSION col, JDIMENSION width, const JSAMPLE *src,
+            JSAMPLE *dst0, JSAMPLE *dst1)
 {
-  JDIMENSION col = 0;
-  JDIMENSION src_col = 0;
-
-  if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
+  if ((((uintptr_t)src | (uintptr_t)dst0 | (uintptr_t)dst1) & 15) == 0) {
     /* width - col >= 32 implies at least 16 source samples exist. */
-    while (width - col >= 32) {
-      expand16_mmi(src + src_col, dst + col);
-      col += 32;
-      src_col += 16;
-    }
+    for (; width - col >= 32; col += 32)
+      expand16_pair_mmi(src + col / 2, dst0 + col, dst1 + col);
   }
-
-  for (; col < width; src_col++) {
-    JSAMPLE value = src[src_col];
-    dst[col++] = value;
-    if (col < width)
-      dst[col++] = value;
-  }
+  for (; col < width; col++)
+    dst0[col] = dst1[col] = src[col / 2];
 }
 
 HIDDEN void
@@ -92,10 +64,21 @@ jsimd_h2v1_upsample_ps2mmi(int max_v_samp_factor, JDIMENSION output_width,
                            JSAMPARRAY *output_data_ptr)
 {
   JSAMPARRAY output_data = *output_data_ptr;
+  unsigned int blocks = output_width / 128;
   int row;
 
-  for (row = 0; row < max_v_samp_factor; row++)
-    expand_row(output_width, input_data[row], output_data[row]);
+  for (row = 0; row < max_v_samp_factor; row++) {
+    const JSAMPLE *src = input_data[row];
+    JSAMPLE *dst = output_data[row];
+    JDIMENSION col = 0;
+
+    if (blocks && (((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
+      jsimd_h2v1_upsample_core_ps2mmi(src, dst, dst, blocks);
+      col = blocks * 128;
+    }
+    if (col != output_width)
+      expand_tail(col, output_width, src, dst, dst);
+  }
 }
 
 HIDDEN void
@@ -104,6 +87,7 @@ jsimd_h2v2_upsample_ps2mmi(int max_v_samp_factor, JDIMENSION output_width,
                            JSAMPARRAY *output_data_ptr)
 {
   JSAMPARRAY output_data = *output_data_ptr;
+  unsigned int blocks = output_width / 128;
   int inrow, outrow;
 
   for (inrow = outrow = 0; outrow + 1 < max_v_samp_factor;
@@ -111,22 +95,14 @@ jsimd_h2v2_upsample_ps2mmi(int max_v_samp_factor, JDIMENSION output_width,
     const JSAMPLE *src = input_data[inrow];
     JSAMPLE *dst0 = output_data[outrow];
     JSAMPLE *dst1 = output_data[outrow + 1];
-    JDIMENSION col = 0, src_col = 0;
+    JDIMENSION col = 0;
 
-    if ((((uintptr_t)src | (uintptr_t)dst0 | (uintptr_t)dst1) & 15) == 0) {
-      for (; output_width - col >= 32; col += 32, src_col += 16)
-        expand16_pair_mmi(src + src_col, dst0 + col, dst1 + col);
+    if (blocks &&
+        (((uintptr_t)src | (uintptr_t)dst0 | (uintptr_t)dst1) & 15) == 0) {
+      jsimd_h2v2_upsample_core_ps2mmi(src, dst0, dst1, blocks);
+      col = blocks * 128;
     }
-
-    /* For unaligned rows and the bounded tail, write both rows directly. */
-    for (; col < output_width; src_col++) {
-      JSAMPLE value = src[src_col];
-      dst0[col] = value;
-      dst1[col++] = value;
-      if (col < output_width) {
-        dst0[col] = value;
-        dst1[col++] = value;
-      }
-    }
+    if (col != output_width)
+      expand_tail(col, output_width, src, dst0, dst1);
   }
 }

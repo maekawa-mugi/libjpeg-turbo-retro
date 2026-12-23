@@ -1,90 +1,25 @@
 /*
  * Plain 2:1 downsampling for the PlayStation 2 Emotion Engine (R5900).
  *
- * 128-bit MMI handles 16 output samples per iteration.  IJG alternating
- * rounding biases are preserved.  16-byte aligned loads/stores are used
- * only when both input rows and the destination row are aligned.
+ * The 128-bit MMI kernels in kernels-mmi.S handle 32 output samples per
+ * iteration.  IJG alternating rounding biases are preserved.  Unaligned
+ * rows and row ends go through small aligned buffers.
  *
  * SPDX-License-Identifier: Zlib
  */
 #include "../jsimdint.h"
 #include <stdint.h>
+#include <string.h>
 
-static const unsigned short low_byte_mask[8] __attribute__((aligned(16))) =
-  { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-static const unsigned short bias_h1[8] __attribute__((aligned(16))) =
-  { 0, 1, 0, 1, 0, 1, 0, 1 };
-static const unsigned short bias_h2[8] __attribute__((aligned(16))) =
-  { 1, 2, 1, 2, 1, 2, 1, 2 };
-
-/* 32 input bytes -> 16 output bytes.  Source and destination aligned. */
-static void
-downsample16_h1(const JSAMPLE *input, JSAMPLE *output)
-{
-  __asm__ volatile(
-    ".set push\n\t"
-    ".set noreorder\n\t"
-    "lq $8, 0(%0)\n\t"
-    "lq $9, 16(%0)\n\t"
-    "lq $10, 0(%2)\n\t"
-    "lq $13, 0(%3)\n\t"
-    "pand $11, $8, $10\n\t"
-    "pand $12, $9, $10\n\t"
-    "psrlh $8, $8, 8\n\t"
-    "psrlh $9, $9, 8\n\t"
-    "paddh $11, $11, $8\n\t"
-    "paddh $12, $12, $9\n\t"
-    "paddh $11, $11, $13\n\t"
-    "paddh $12, $12, $13\n\t"
-    "psrlh $11, $11, 1\n\t"
-    "psrlh $12, $12, 1\n\t"
-    "ppacb $11, $12, $11\n\t"
-    "sq $11, 0(%1)\n\t"
-    ".set pop\n\t"
-    :
-    : "r" (input), "r" (output), "r" (low_byte_mask), "r" (bias_h1)
-    : "$8", "$9", "$10", "$11", "$12", "$13", "memory");
-}
-
-/* 2 x 32 input bytes -> 16 output bytes (4:2:0). */
-static void
-downsample16_h2(const JSAMPLE *in0, const JSAMPLE *in1, JSAMPLE *output)
-{
-  __asm__ volatile(
-    ".set push\n\t"
-    ".set noreorder\n\t"
-    "lq $8, 0(%0)\n\t"
-    "lq $9, 16(%0)\n\t"
-    "lq $10, 0(%1)\n\t"
-    "lq $11, 16(%1)\n\t"
-    "lq $12, 0(%3)\n\t"
-    "pand $13, $8, $12\n\t"
-    "psrlh $8, $8, 8\n\t"
-    "paddh $13, $13, $8\n\t"
-    "pand $14, $10, $12\n\t"
-    "psrlh $10, $10, 8\n\t"
-    "paddh $13, $13, $14\n\t"
-    "paddh $13, $13, $10\n\t"
-    "pand $14, $9, $12\n\t"
-    "psrlh $9, $9, 8\n\t"
-    "paddh $14, $14, $9\n\t"
-    "pand $15, $11, $12\n\t"
-    "psrlh $11, $11, 8\n\t"
-    "paddh $14, $14, $15\n\t"
-    "paddh $14, $14, $11\n\t"
-    "lq $12, 0(%4)\n\t"
-    "paddh $13, $13, $12\n\t"
-    "paddh $14, $14, $12\n\t"
-    "psrlh $13, $13, 2\n\t"
-    "psrlh $14, $14, 2\n\t"
-    "ppacb $13, $14, $13\n\t"
-    "sq $13, 0(%2)\n\t"
-    ".set pop\n\t"
-    :
-    : "r" (in0), "r" (in1), "r" (output),
-      "r" (low_byte_mask), "r" (bias_h2)
-    : "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "memory");
-}
+/* Produce blocks * 32 output samples.  All pointers 16-byte aligned. */
+EXTERN(void) jsimd_h2v1_downsample_core_ps2mmi(const JSAMPLE *src,
+                                               const JSAMPLE *unused,
+                                               JSAMPLE *dst,
+                                               unsigned int blocks);
+EXTERN(void) jsimd_h2v2_downsample_core_ps2mmi(const JSAMPLE *src0,
+                                               const JSAMPLE *src1,
+                                               JSAMPLE *dst,
+                                               unsigned int blocks);
 
 /* The IJG scalar downsampler replicates the last input sample to the
  * padded MCU width *before* averaging.  Preserve this behavior, including
@@ -104,29 +39,55 @@ pad_right(JSAMPARRAY input, int rows, JDIMENSION width,
   }
 }
 
-HIDDEN void
-jsimd_h2v1_downsample_ps2mmi(JDIMENSION image_width, int max_v_samp_factor,
-                             JDIMENSION v_samp_factor,
-                             JDIMENSION width_in_blocks, JSAMPARRAY input_data,
-                             JSAMPARRAY output_data)
+static INLINE void
+downsample_rows(JDIMENSION image_width, int max_v_samp_factor,
+                JDIMENSION v_samp_factor, JDIMENSION width_in_blocks,
+                JSAMPARRAY input_data, JSAMPARRAY output_data, int vertical)
 {
   JDIMENSION cols = width_in_blocks * DCTSIZE;
   int row;
   pad_right(input_data, max_v_samp_factor, image_width, cols * 2);
 
   for (row = 0; row < (int)v_samp_factor; row++) {
-    const JSAMPLE *src = input_data[row];
+    const JSAMPLE *src0 = input_data[vertical * row];
+    const JSAMPLE *src1 = input_data[vertical * row + vertical - 1];
     JSAMPLE *dst = output_data[row];
     JDIMENSION col = 0;
 
-    if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
-      for (; cols - col >= 16; col += 16)
-        downsample16_h1(src + 2 * col, dst + col);
+    if (cols >= 32 &&
+        (((uintptr_t)src0 | (uintptr_t)src1 | (uintptr_t)dst) & 15) == 0) {
+      if (vertical == 1)
+        jsimd_h2v1_downsample_core_ps2mmi(src0, src1, dst, cols / 32);
+      else
+        jsimd_h2v2_downsample_core_ps2mmi(src0, src1, dst, cols / 32);
+      col = cols & ~(JDIMENSION)31;
     }
-    for (; col < cols; col++)
-      dst[col] = (JSAMPLE)((src[2 * col] + src[2 * col + 1] +
-                             (col & 1)) >> 1);
+    while (col < cols) {
+      JSAMPLE in[2][64] __attribute__((aligned(16)));
+      JSAMPLE out[32] __attribute__((aligned(16)));
+      JDIMENSION count = cols - col < 32 ? cols - col : 32;
+
+      memcpy(in[0], src0 + 2 * col, 2 * count);
+      if (vertical == 1) {
+        jsimd_h2v1_downsample_core_ps2mmi(in[0], in[0], out, 1);
+      } else {
+        memcpy(in[1], src1 + 2 * col, 2 * count);
+        jsimd_h2v2_downsample_core_ps2mmi(in[0], in[1], out, 1);
+      }
+      memcpy(dst + col, out, count);
+      col += count;
+    }
   }
+}
+
+HIDDEN void
+jsimd_h2v1_downsample_ps2mmi(JDIMENSION image_width, int max_v_samp_factor,
+                             JDIMENSION v_samp_factor,
+                             JDIMENSION width_in_blocks, JSAMPARRAY input_data,
+                             JSAMPARRAY output_data)
+{
+  downsample_rows(image_width, max_v_samp_factor, v_samp_factor,
+                  width_in_blocks, input_data, output_data, 1);
 }
 
 HIDDEN void
@@ -135,24 +96,6 @@ jsimd_h2v2_downsample_ps2mmi(JDIMENSION image_width, int max_v_samp_factor,
                              JDIMENSION width_in_blocks, JSAMPARRAY input_data,
                              JSAMPARRAY output_data)
 {
-  JDIMENSION cols = width_in_blocks * DCTSIZE;
-  int row;
-  pad_right(input_data, max_v_samp_factor, image_width, cols * 2);
-
-  for (row = 0; row < (int)v_samp_factor; row++) {
-    const JSAMPLE *src0 = input_data[2 * row];
-    const JSAMPLE *src1 = input_data[2 * row + 1];
-    JSAMPLE *dst = output_data[row];
-    JDIMENSION col = 0;
-
-    if ((((uintptr_t)src0 | (uintptr_t)src1 |
-           (uintptr_t)dst) & 15) == 0) {
-      for (; cols - col >= 16; col += 16)
-        downsample16_h2(src0 + 2 * col, src1 + 2 * col, dst + col);
-    }
-    for (; col < cols; col++)
-      dst[col] = (JSAMPLE)((src0[2 * col] + src0[2 * col + 1] +
-                             src1[2 * col] + src1[2 * col + 1] +
-                             (1 + (col & 1))) >> 2);
-  }
+  downsample_rows(image_width, max_v_samp_factor, v_samp_factor,
+                  width_in_blocks, input_data, output_data, 2);
 }

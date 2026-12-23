@@ -2,21 +2,15 @@
  * PlayStation 2 R5900 MMI YCbCr -> 8-bit RGB/RGBA pixel conversion.
  *
  * Use the exact IJG/libjpeg-turbo 16.16 fixed-point YCbCr coefficients
- * and rounding.  RGBX/BGRX/XBGR/XRGB variants use 128-bit MMI signed
- * halfword saturation and byte packing for four pixels per iteration.
- *
- * The color products remain 32-bit scalar until a full-vector
- * multiplication kernel is validated.  This is an experimental partial
- * vector backend, not a claim of an optimized full SIMD color matrix.
+ * and rounding.  RGBX/BGRX/XBGR/XRGB use the 16-pixel kernels in
+ * kernels-mmi.S; their reduced-precision constants give the same result
+ * for every Y, Cb and Cr.  Three-byte output is scalar.
  *
  * SPDX-License-Identifier: Zlib
  */
 #include "../jsimdint.h"
 #include <stdint.h>
 #include <string.h>
-
-static const short clamp255[8] __attribute__((aligned(16))) =
-  { 255, 255, 255, 255, 255, 255, 255, 255 };
 
 /* Identical coefficient rounding to build_ycc_rgb_table() in jdcolor.c.
  * signed right shift is arithmetic on the PS2 R5900 compiler.
@@ -41,38 +35,6 @@ clip_byte(int value)
   return (JSAMPLE)value;
 }
 
-/* Input is 16 halfwords: four pixels in their requested byte order.
- * PPACB packs low 8 bytes from RT and high 8 bytes from RS.  P_MAX/MIN
- * are signed-halfword clipping bounds, not modulo-256 truncation.
- * Dest may be unaligned, in which case a temporary aligned store is used.
- */
-static INLINE void
-pack4_mmi(const short *halfwords, JSAMPLE *dst)
-{
-  JSAMPLE temporary[16] __attribute__((aligned(16)));
-  JSAMPLE *target = (((uintptr_t)dst & 15) == 0) ? dst : temporary;
-
-  __asm__ volatile(
-    ".set push\n\t"
-    ".set noreorder\n\t"
-    "lq $8, 0(%0)\n\t"
-    "lq $9, 16(%0)\n\t"
-    "lq $10, 0(%1)\n\t"
-    "pmaxh $8, $8, $0\n\t"
-    "pmaxh $9, $9, $0\n\t"
-    "pminh $8, $8, $10\n\t"
-    "pminh $9, $9, $10\n\t"
-    "ppacb $8, $9, $8\n\t"
-    "sq $8, 0(%2)\n\t"
-    ".set pop\n\t"
-    :
-    : "r" (halfwords), "r" (clamp255), "r" (target)
-    : "$8", "$9", "$10", "memory");
-
-  if (target == temporary)
-    memcpy(dst, temporary, 16);
-}
-
 static void
 convert_rows(JDIMENSION width, JSAMPIMAGE input_buf, JDIMENSION input_row,
              JSAMPARRAY output_buf, int num_rows,
@@ -85,23 +47,6 @@ convert_rows(JDIMENSION width, JSAMPIMAGE input_buf, JDIMENSION input_row,
     const JSAMPLE *crp = input_buf[2][input_row + row];
     JSAMPLE *dst = output_buf[row];
     JDIMENSION col = 0;
-
-    if (pixel_size == 4) {
-      for (; width - col >= 4; col += 4) {
-        short lanes[16] __attribute__((aligned(16)));
-        int k;
-        for (k = 0; k < 4; k++) {
-          short r, g, b;
-          convert_pixel((int)yp[col + k], (int)cbp[col + k],
-                        (int)crp[col + k], &r, &g, &b);
-          lanes[4 * k + red] = r;
-          lanes[4 * k + green] = g;
-          lanes[4 * k + blue] = b;
-          lanes[4 * k + alpha] = 255;
-        }
-        pack4_mmi(lanes, dst + col * 4);
-      }
-    }
 
     for (; col < width; col++) {
       short r, g, b;
@@ -134,15 +79,70 @@ PS2_YCC_CONVERTER(jsimd_ycc_extrgb_convert_ps2mmi,
 PS2_YCC_CONVERTER(jsimd_ycc_extbgr_convert_ps2mmi,
                   EXT_BGR_PIXELSIZE,
                   EXT_BGR_RED, EXT_BGR_GREEN, EXT_BGR_BLUE, -1)
-PS2_YCC_CONVERTER(jsimd_ycc_extrgbx_convert_ps2mmi,
-                  EXT_RGBX_PIXELSIZE,
-                  EXT_RGBX_RED, EXT_RGBX_GREEN, EXT_RGBX_BLUE, 3)
-PS2_YCC_CONVERTER(jsimd_ycc_extbgrx_convert_ps2mmi,
-                  EXT_BGRX_PIXELSIZE,
-                  EXT_BGRX_RED, EXT_BGRX_GREEN, EXT_BGRX_BLUE, 3)
-PS2_YCC_CONVERTER(jsimd_ycc_extxbgr_convert_ps2mmi,
-                  EXT_XBGR_PIXELSIZE,
-                  EXT_XBGR_RED, EXT_XBGR_GREEN, EXT_XBGR_BLUE, 0)
-PS2_YCC_CONVERTER(jsimd_ycc_extxrgb_convert_ps2mmi,
-                  EXT_XRGB_PIXELSIZE,
-                  EXT_XRGB_RED, EXT_XRGB_GREEN, EXT_XRGB_BLUE, 0)
+
+/* Convert blocks * 16 pixels.  The aligned kernels need all four pointers
+ * to be 16-byte aligned.  rgbx writes 0xFF last, xrgb writes it first. */
+typedef void (*ycc_kernel) (const JSAMPLE *y, const JSAMPLE *cb,
+                            const JSAMPLE *cr, JSAMPLE *dst,
+                            unsigned int blocks, const void *constants);
+#define PS2_YCC_KERNEL(name) \
+EXTERN(void) name(const JSAMPLE *y, const JSAMPLE *cb, const JSAMPLE *cr, \
+                  JSAMPLE *dst, unsigned int blocks, const void *constants);
+PS2_YCC_KERNEL(jsimd_ycc_rgbx_aligned_ps2mmi)
+PS2_YCC_KERNEL(jsimd_ycc_rgbx_unaligned_ps2mmi)
+PS2_YCC_KERNEL(jsimd_ycc_xrgb_aligned_ps2mmi)
+PS2_YCC_KERNEL(jsimd_ycc_xrgb_unaligned_ps2mmi)
+extern const int jconst_ycc_rgb_ps2mmi[], jconst_ycc_bgr_ps2mmi[];
+
+static void
+convert_rows4(JDIMENSION width, JSAMPIMAGE input_buf, JDIMENSION input_row,
+              JSAMPARRAY output_buf, int num_rows, ycc_kernel aligned,
+              ycc_kernel unaligned, const void *constants)
+{
+  unsigned int blocks = width / 16, tail = width % 16;
+  JDIMENSION done = width - tail;
+
+  for (; --num_rows >= 0; input_row++, output_buf++) {
+    const JSAMPLE *y = input_buf[0][input_row];
+    const JSAMPLE *cb = input_buf[1][input_row];
+    const JSAMPLE *cr = input_buf[2][input_row];
+    JSAMPLE *dst = *output_buf;
+
+    if (blocks) {
+      if ((((uintptr_t)y | (uintptr_t)cb | (uintptr_t)cr |
+            (uintptr_t)dst) & 15) == 0)
+        aligned(y, cb, cr, dst, blocks, constants);
+      else
+        unaligned(y, cb, cr, dst, blocks, constants);
+    }
+    if (tail) {
+      /* Never read or write past the end of a row. */
+      JSAMPLE in[3][16] __attribute__((aligned(16)));
+      JSAMPLE out[64] __attribute__((aligned(16)));
+
+      memcpy(in[0], y + done, tail);
+      memcpy(in[1], cb + done, tail);
+      memcpy(in[2], cr + done, tail);
+      aligned(in[0], in[1], in[2], out, 1, constants);
+      memcpy(dst + 4 * done, out, 4 * tail);
+    }
+  }
+}
+
+#define PS2_YCC_CONVERTER4(layout, order, constants) \
+HIDDEN void \
+jsimd_ycc_##layout##_convert_ps2mmi(JDIMENSION width, JSAMPIMAGE input_buf, \
+                                    JDIMENSION input_row, \
+                                    JSAMPARRAY output_buf, int num_rows) \
+{ \
+  convert_rows4(width, input_buf, input_row, output_buf, num_rows, \
+                jsimd_ycc_##order##_aligned_ps2mmi, \
+                jsimd_ycc_##order##_unaligned_ps2mmi, constants); \
+}
+
+/* The constants name the order of the color bytes from the high address
+ * down for xrgb, hence the exchange there. */
+PS2_YCC_CONVERTER4(extrgbx, rgbx, jconst_ycc_rgb_ps2mmi)
+PS2_YCC_CONVERTER4(extbgrx, rgbx, jconst_ycc_bgr_ps2mmi)
+PS2_YCC_CONVERTER4(extxbgr, xrgb, jconst_ycc_rgb_ps2mmi)
+PS2_YCC_CONVERTER4(extxrgb, xrgb, jconst_ycc_bgr_ps2mmi)
